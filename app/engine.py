@@ -4,6 +4,9 @@
 
 * 同一提示词一次 prefill，产生的物理帧在所有新分支间共享；
 * 分支追加 token 时复用已有缓存做增量解码；
+* 分支可以回退（rewind）到序列中的任意位置作为新末尾：截去其后的 KV，
+  丢弃无人引用的整页；回退不分配新帧，因此页池已满时也能成功；
+* 回退后卡片立即给出的下一 token 预测由保留的 KV 增量重算，与从头推理一致；
 * 整次追加先做容量预检，物理页放不下则整次拒绝（CacheFullError），分支进度不变；
 * 关闭分支仅回收引用计数归零的物理帧，可立即被其他分支的追加使用。
 
@@ -42,6 +45,15 @@ class Branch:
     append_count: int = 0
     last_refused: str | None = None
     history: list[dict] = field(default_factory=list)
+
+    @property
+    def kv_len(self) -> int:
+        """逻辑 KV 长度。
+
+        正常情况下等于序列长度；回退之后分支只保留 ``length`` 个位置的 KV，
+        末尾未写满的物理帧里可能仍残留旧数据，读取时必须按此长度截断。
+        """
+        return self.length
 
 
 class InferenceEngine:
@@ -152,8 +164,9 @@ class InferenceEngine:
                     f"追加后长度 {b.length + len(ids)} 超过 max_pos={self.cfg.max_pos}")
 
             # 容量预检：不够则整次拒绝，不改动任何状态
-            if not self.cache.can_append(b.page_table, len(ids)):
-                need, _ = self.cache._append_requirements(b.page_table, len(ids))
+            if not self.cache.can_append(b.page_table, len(ids), b.kv_len):
+                need, _ = self.cache._append_requirements(
+                    b.page_table, len(ids), b.kv_len)
                 b.last_refused = (
                     f"页数不足：本次追加需要 {need} 个空闲页，"
                     f"当前仅剩 {self.cache.free_pages} 个")
@@ -161,7 +174,7 @@ class InferenceEngine:
 
             # 逐 token 增量解码，先收集结果，全部成功后再写入分页缓存
             staged: list[tuple[int, np.ndarray, list]] = []
-            past_kv = self.cache.gather(b.page_table)
+            past_kv = self.cache.gather(b.page_table, b.kv_len)
             for tid in ids:
                 position = b.length + len(staged)
                 logits, new_kv = self.model.decode_step(tid, position, past_kv)
@@ -178,7 +191,7 @@ class InferenceEngine:
                  np.stack([s[2][layer][1] for s in staged], axis=0))
                 for layer in range(self.cfg.n_layers)
             ]
-            self.cache.append(b.page_table, kv_arrays)
+            self.cache.append(b.page_table, kv_arrays, b.kv_len)
 
             b.tokens.extend(ids)
             b.length += len(ids)
@@ -191,6 +204,55 @@ class InferenceEngine:
                 "next_token_id": int(np.argmax(b.last_logits)),
             })
             return self._branch_view(b)
+
+    # ------------------------------------------------------------------ #
+    # 回退：把序列中的某个 token 设为新末尾，截去其后的 KV
+    # ------------------------------------------------------------------ #
+    def rewind_branch(self, branch_id: int, keep_length: int) -> dict:
+        """把分支回退到只保留前 ``keep_length`` 个 token。
+
+        * 不分配任何新物理帧，页池已满时也能成功；
+        * 截去的整页若引用计数归零，立即归还空闲池；
+        * 保留位置之后、仍在共享末页里的残留数据不会被读取（逻辑长度截断），
+          也不会被追加覆盖——追加时若末页仍共享会先 COW，独占则可直接复用槽位；
+        * 被选中保留的最后一个 token 用前缀 KV 增量重算，卡片立即得到
+          与从头推理一致的下一 token 预测。
+        """
+        if isinstance(keep_length, bool) or not isinstance(keep_length, int):
+            raise EngineError("回退位置必须是整数")
+        with self._lock:
+            b = self._branches.get(branch_id)
+            if b is None:
+                raise BranchNotFound(f"分支 {branch_id} 不存在")
+            if keep_length < 1:
+                raise EngineError("回退后至少保留 1 个 token")
+            if keep_length > b.length:
+                raise EngineError(
+                    f"回退位置 {keep_length} 超出分支当前长度 {b.length}")
+
+            before_used = self.cache.used_pages
+            dropped = self.cache.truncate(b.page_table, keep_length)
+            b.tokens = b.tokens[:keep_length]
+            b.length = keep_length
+
+            # 复用保留前缀的 KV，重算被选中的 token（位置 keep_length-1）
+            past_kv = self.cache.gather(b.page_table, keep_length - 1)
+            logits, _ = self.model.decode_step(
+                b.tokens[-1], keep_length - 1, past_kv)
+            b.last_logits = logits.copy()
+            b.last_refused = None
+            reclaimed = before_used - self.cache.used_pages
+            b.history.append({
+                "rewound_to": keep_length,
+                "reclaimed_pages": reclaimed,
+                "next_token_id": int(np.argmax(b.last_logits)),
+            })
+            return {
+                "branch": self._branch_view(b),
+                "kept_length": keep_length,
+                "dropped_pages": list(dropped),
+                "reclaimed_pages": reclaimed,
+            }
 
     # ------------------------------------------------------------------ #
     # 关闭/重置：只回收无人再用的页

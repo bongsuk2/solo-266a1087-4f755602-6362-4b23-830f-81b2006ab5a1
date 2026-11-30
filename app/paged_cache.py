@@ -9,6 +9,11 @@
   其他分支看到的旧帧保持不变；
 * 整页（已填满）被共享时无需复制——追加只会写入新分配的帧。
 
+每个分支还可以持有比物理帧 ``fill`` 更短的 *逻辑 KV 长度*（rewind 之后出现）：
+``gather`` / ``append`` 都接受 ``kv_len`` 参数，只读写该长度以内的槽位，
+共享帧的物理内容因此不会被某个分支的回退破坏。
+``truncate`` 丢弃逻辑长度之后整页，引用计数归零的帧立即回到空闲池。
+
 缓存本身不做加锁，由上层引擎串行化访问。
 """
 
@@ -119,86 +124,127 @@ class PagedKVCache:
             written += take
         return table
 
-    def _append_requirements(self, page_table, n_tokens):
-        """计算追加 n 个 token 需要的额外空闲帧数，以及是否触发 COW。"""
+    def _append_requirements(self, page_table, n_tokens, kv_len=None):
+        """计算追加 n 个 token 需要的额外空闲帧数，以及是否触发 COW。
+
+        ``kv_len`` 为分支当前的逻辑 KV 长度；省略时视为整页表都已写满
+        （即 ``sum(fill)``），与旧的调用方式兼容。
+        """
         if n_tokens == 0:
             return 0, False
         if not page_table:
             return math.ceil(n_tokens / self.page_size), False
 
+        if kv_len is None:
+            last_fill = int(self.fill[page_table[-1]])
+        else:
+            last_fill = kv_len - (len(page_table) - 1) * self.page_size
         last = page_table[-1]
-        last_fill = int(self.fill[last])
         shared = self.refs[last] > 1
         cow = shared and last_fill < self.page_size
         need = 1 if cow else 0
 
-        if cow:
-            # COW 后得到 fill=last_fill 的私有末帧
-            room = self.page_size - last_fill
-        else:
-            room = self.page_size - last_fill
+        room = self.page_size - last_fill
         overflow = max(0, n_tokens - room)
         need += math.ceil(overflow / self.page_size)
         return need, cow
 
-    def can_append(self, page_table, n_tokens: int) -> bool:
-        need, _ = self._append_requirements(page_table, n_tokens)
+    def can_append(self, page_table, n_tokens: int, kv_len=None) -> bool:
+        need, _ = self._append_requirements(page_table, n_tokens, kv_len)
         return need <= self.free_pages
 
-    def append(self, page_table, new_kv_per_layer):
+    def append(self, page_table, new_kv_per_layer, kv_len=None):
         """向分支页表追加 n 个新 token 的 KV（原地修改页表）。
 
+        ``kv_len`` 是追加前分支的逻辑 KV 长度（rewind 后可能短于物理填充度）。
         空间不足时抛 CacheFullError，且不改动任何现有状态（容量先于写入检查）。
         """
         n = new_kv_per_layer[0][0].shape[0]
         if n == 0:
             return page_table
-        need, cow = self._append_requirements(page_table, n)
+        if kv_len is None:
+            kv_len = sum(int(self.fill[fid]) for fid in page_table)
+        need, cow = self._append_requirements(page_table, n, kv_len)
         if need > self.free_pages:
             raise CacheFullError(need, self.free_pages)
 
         if cow:
             old = page_table[-1]
             new = self._alloc_frame()
-            old_fill = int(self.fill[old])
-            self.k_store[new, :, :old_fill] = self.k_store[old, :, :old_fill]
-            self.v_store[new, :, :old_fill] = self.v_store[old, :, :old_fill]
-            self.fill[new] = old_fill
+            # 只复制逻辑保留的槽位；回退点之后可能残留旧数据，不能一并带走
+            logical_fill = kv_len - (len(page_table) - 1) * self.page_size
+            self.k_store[new, :, :logical_fill] = self.k_store[old, :, :logical_fill]
+            self.v_store[new, :, :logical_fill] = self.v_store[old, :, :logical_fill]
+            self.fill[new] = logical_fill
             page_table[-1] = new
             self._release_frame(old)  # 旧帧若无其他引用则回收
         elif not page_table:
             # 防御性分支：空页表追加时先分配首帧（正常路径由 prefill 保证非空）
             page_table.append(self._alloc_frame())
 
+        # 写入从逻辑长度处开始，即使末帧物理上更满也覆盖这些槽位
         written = 0
+        pos = kv_len
         while written < n:
-            last = page_table[-1]
-            if self.fill[last] == self.page_size:
-                last = self._alloc_frame()
-                page_table.append(last)
-            room = self.page_size - int(self.fill[last])
-            take = min(room, n - written)
-            base = int(self.fill[last])
+            idx = pos // self.page_size
+            base = pos % self.page_size
+            if idx >= len(page_table):
+                page_table.append(self._alloc_frame())
+            last = page_table[idx]
+            take = min(self.page_size - base, n - written)
             sl_in = slice(written, written + take)
             for layer, (nk, nv) in enumerate(new_kv_per_layer):
                 self.k_store[last, layer, base:base + take] = nk[sl_in]
                 self.v_store[last, layer, base:base + take] = nv[sl_in]
-            self.fill[last] = base + take
+            self.fill[last] = max(int(self.fill[last]), base + take)
+            pos += take
             written += take
         return page_table
 
-    def gather(self, page_table):
-        """按页表逻辑顺序拼出每层完整的 (K, V)，用于增量注意力计算。"""
+    def truncate(self, page_table, kv_len: int) -> list[int]:
+        """把页表截断到逻辑长度 ``kv_len``，返回被丢弃的整页帧 id 列表。
+
+        * ``kv_len`` 必须落在页表覆盖范围内；
+        * 丢弃 ``kv_len`` 之后的所有整页，逐个释放引用，无人引用的帧回到空闲池；
+        * 保留页（含部分填充的末页）的物理内容不动——其他分支可能仍共享它，
+          该分支之后读写都会受 ``kv_len`` 约束，因此不会读到多余槽位。
+        """
+        if kv_len < 0:
+            raise ValueError("kv_len 不能为负数")
+        keep_pages = (kv_len + self.page_size - 1) // self.page_size
+        capacity = len(page_table) * self.page_size
+        if kv_len > capacity:
+            raise ValueError(
+                f"kv_len={kv_len} 超出页表容量 {capacity}")
+        dropped = page_table[keep_pages:]
+        del page_table[keep_pages:]
+        for fid in dropped:
+            self._release_frame(fid)
+        return dropped
+
+    def gather(self, page_table, kv_len=None):
+        """按页表逻辑顺序拼出每层完整的 (K, V)，用于增量注意力计算。
+
+        ``kv_len`` 为分支的逻辑 KV 长度；省略则使用全部已填满的槽位。
+        """
+        if kv_len is None:
+            kv_len = sum(int(self.fill[fid]) for fid in page_table)
+        remaining = kv_len
         k_parts = [[] for _ in range(self.n_layers)]
         v_parts = [[] for _ in range(self.n_layers)]
         for fid in page_table:
-            f = int(self.fill[fid])
+            if remaining <= 0:
+                break
+            f = min(int(self.fill[fid]), remaining)
+            remaining -= f
             for layer in range(self.n_layers):
                 k_parts[layer].append(self.k_store[fid, layer, :f])
                 v_parts[layer].append(self.v_store[fid, layer, :f])
         return [
-            (np.concatenate(k_parts[layer], axis=0),
-             np.concatenate(v_parts[layer], axis=0))
+            (np.concatenate(k_parts[layer], axis=0) if k_parts[layer]
+             else np.zeros((0, self.n_heads, self.head_dim), dtype=np.float32),
+             np.concatenate(v_parts[layer], axis=0) if v_parts[layer]
+             else np.zeros((0, self.n_heads, self.head_dim), dtype=np.float32))
             for layer in range(self.n_layers)
         ]
 

@@ -67,9 +67,26 @@ function renderCache(state) {
 
 function seqHtml(branch) {
   const p = branch.prompt.length;
-  const prompt = branch.tokens.slice(0, p).map((t) => `<span class="prompt-tok">${t}</span>`).join(" ");
-  const extra = branch.tokens.slice(p).map((t) => `<span class="new-tok">${t}</span>`).join(" ");
+  const tok = (t, i) => {
+    const cls = i < p ? "prompt-tok" : "new-tok";
+    const end = i === branch.tokens.length - 1 ? " is-end" : "";
+    return `<button type="button" class="tok ${cls}${end}" data-keep="${i + 1}"
+      title="把第 ${i + 1} 个 token 设为新末尾">${t}</button>`;
+  };
+  const prompt = branch.tokens.slice(0, p).map((t, i) => tok(t, i)).join(" ");
+  const extra = branch.tokens.slice(p)
+    .map((t, i) => tok(t, p + i)).join(" ");
   return `<div class="seq">${prompt}${extra ? `<span class="sep">|</span>${extra}` : ""}</div>`;
+}
+
+function historyHtml(branch) {
+  return branch.history.map((h) => {
+    if (h.rewound_to !== undefined) {
+      return `回退到第 ${h.rewound_to} 个 token（回收 ${h.reclaimed_pages} 页）`
+        + ` → 预测 ${h.next_token_id}`;
+    }
+    return `#${h.seq} 追加 [${h.appended.join(", ")}] → 预测 ${h.next_token_id}`;
+  }).join("；");
 }
 
 function renderBranches(state) {
@@ -84,6 +101,7 @@ function renderBranches(state) {
         <span class="tag pages">逻辑页 ${b.logical_pages}（页表 ${b.page_table.join(" → ") || "空"}）</span>
         <span class="tag">序列长度 ${b.length}</span>
         <span class="tag">已追加 ${b.append_count} 次</span>
+        <span class="tag hint">点击任一 token 设为新末尾</span>
         ${b.last_refused ? `<span class="tag refused">${b.last_refused}</span>` : ""}
       </div>
       ${seqHtml(b)}
@@ -98,9 +116,7 @@ function renderBranches(state) {
         <button type="button" class="danger close-btn">关闭分支并回收</button>
         <span class="verify-out"></span>
       </div>
-      ${b.history.length ? `<div class="history">追加记录：${b.history
-        .map((h) => `#${h.seq} 追加 [${h.appended.join(", ")}] → 预测 ${h.next_token_id}`)
-        .join("；")}</div>` : ""}
+      ${b.history.length ? `<div class="history">操作记录：${historyHtml(b)}</div>` : ""}
     </div>
   `).join("");
 
@@ -111,6 +127,16 @@ function renderBranches(state) {
     card.querySelector(".verify-btn").addEventListener("click", () => doVerify(id, card));
     card.querySelector(".append-input").addEventListener("keydown", (e) => {
       if (e.key === "Enter") doAppend(id, card);
+    });
+    card.querySelectorAll(".tok").forEach((tok) => {
+      tok.addEventListener("click", () => {
+        const keep = Number(tok.dataset.keep);
+        if (keep === state.branches.find((b) => b.branch_id === id)?.length) {
+          showToast(`分支 #${id} 的该 token 已经是末尾`, "info");
+          return;
+        }
+        doRewind(id, keep, card);
+      });
     });
   });
 }
@@ -160,6 +186,25 @@ async function doAppend(id, card) {
   } catch (err) {
     if (err.status === 409) {
       showToast(`分支 #${id}：${err.message}（本次追加已拒绝，分支进度不变）`, "error");
+    } else {
+      showToast(err.message, "error");
+    }
+    refresh();
+  }
+}
+
+async function doRewind(id, keep, card) {
+  try {
+    const data = await callApi("POST", `/api/branches/${id}/rewind`, { keep_length: keep });
+    showToast(
+      `分支 #${id} 已回退到第 ${keep} 个 token，`
+      + `回收 ${data.reclaimed_pages} 个无人引用的物理页`,
+      "success");
+    renderCache(data.state);
+    renderBranches(data.state);
+  } catch (err) {
+    if (err.status === 409) {
+      showToast(`分支 #${id}：${err.message}`, "error");
     } else {
       showToast(err.message, "error");
     }

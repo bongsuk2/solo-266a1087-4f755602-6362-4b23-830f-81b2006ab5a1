@@ -55,6 +55,12 @@ def create_app(config: AppConfig | None = None,
         view = engine.append_tokens(branch_id, body.get("token_ids"))
         return jsonify({"branch": view, "state": engine.snapshot()})
 
+    @app.post("/api/branches/<int:branch_id>/rewind")
+    def rewind(branch_id: int):
+        body = request.get_json(silent=True) or {}
+        result = engine.rewind_branch(branch_id, body.get("keep_length"))
+        return jsonify({**result, "state": engine.snapshot()})
+
     @app.post("/api/branches/<int:branch_id>/verify")
     def verify(branch_id: int):
         return jsonify(engine.verify_branch(branch_id))

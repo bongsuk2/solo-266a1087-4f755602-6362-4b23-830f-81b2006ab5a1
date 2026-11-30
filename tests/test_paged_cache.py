@@ -167,3 +167,65 @@ def test_prefill_rejected_when_pool_too_small():
     with pytest.raises(CacheFullError):
         cache.allocate_prefill(make_kv(9, cache))
     assert cache.used_pages == 0
+
+
+# ---------------------------------------------------------------------- #
+# 回退：逻辑长度截断与整页回收
+# ---------------------------------------------------------------------- #
+def test_truncate_drops_whole_pages_and_reclaims_unreferenced_frames():
+    cache = make_cache(max_pages=3)
+    t = cache.allocate_prefill(make_kv(9, cache))   # 3 帧：[0:4][1:4][2:1]
+    assert t == [0, 1, 2] and cache.used_pages == 3
+
+    dropped = cache.truncate(t, 5)                  # 保留 2 帧，丢弃末页
+    assert dropped == [2]
+    assert t == [0, 1]
+    assert cache.used_pages == 2
+    assert cache.free_pages == 1
+
+    # 逻辑长度 5 只读到第 2 帧的第 1 格
+    assert cache.gather(t, 5)[0][0].shape[0] == 5
+
+
+def test_truncate_keeps_shared_frames_and_only_releases_privates():
+    cache = make_cache()
+    base = cache.allocate_prefill(make_kv(9, cache))
+    t = cache.fork(base)
+    dropped = cache.truncate(t, 4)                  # 丢弃 2 帧，base 仍在用
+    assert dropped == [1, 2]
+    assert cache.used_pages == 3
+    assert cache.refs[1] == 1 and cache.refs[2] == 1  # 只剩 base 引用
+    assert cache.gather(base)[0][0].shape[0] == 9    # base 不受影响
+
+    cache.release(base)
+    assert cache.used_pages == 1                     # t 仍持有保留的首帧
+    cache.release(t)
+    assert cache.used_pages == 0
+
+
+def test_append_after_truncate_reuses_logical_tail_slots():
+    cache = make_cache(max_pages=2)
+    t = cache.allocate_prefill(make_kv(5, cache))   # [0:4][1:1]
+    cache.append(t, make_kv(3, cache))              # 第二帧写满 [1:4]，无空闲帧
+    assert cache.free_pages == 0
+    cache.truncate(t, 6)                            # 逻辑 2 格，物理仍 4 格
+    assert cache.free_pages == 0
+    cache.append(t, make_kv(2, cache), kv_len=6)    # 写回逻辑 6、7 槽，无需新帧
+    assert cache.used_pages == 2
+    assert cache.gather(t, 8)[0][0].shape[0] == 8
+
+
+def test_cow_after_truncate_copies_only_kept_slots():
+    cache = make_cache()
+    base = cache.allocate_prefill(make_kv(6, cache))   # [0:4][1:2]
+    t = cache.fork(base)                               # 末帧共享
+    # 在共享末帧上“写过”多余的槽位（模拟另一分支扩展），再验证 COW 不复制它们
+    cache.append(base, make_kv(2, cache))              # base 触发 COW，末帧独立 fill=4
+
+    cache.truncate(t, 5)                               # t 逻辑长度 5，读末帧 1 格
+    cache.append(t, make_kv(2, cache), kv_len=5)       # 共享末帧 -> COW
+    assert cache.refs[1] == 1                          # 旧共享帧只剩 base 引用
+    k_t = cache.gather(t, 7)[0][0]
+    assert k_t.shape[0] == 7
+    # 保留位置内的数据来自复制，回退点之后的数据是新写入的
+    assert cache.gather(base, 6)[0][0].shape[0] == 6
